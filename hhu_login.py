@@ -17,6 +17,7 @@
     3 跳过（断路器置位 / SSID 不匹配）
     4 认证被服务器拒绝（账号密码错误 / 触发验证码 / 服务不存在）
     5 配置问题（config.ini 缺失或账号密码未填）
+    6 HTTPS 登录连接或证书不可用 / 登录接口要求重定向（未降级到 HTTP）
 
 打包说明: 守护 exe 必须用 --windowed 打包（GUI 子系统）。PyInstaller 默认打出来的是
           控制台子系统，计划任务每次调用 Windows 都会分配一个黑色控制台窗口——
@@ -78,9 +79,12 @@ auto_exit_minutes = 0
 [advanced]
 ; 是否写调试日志 logs/hhu_login_debug.log
 debug = true
+; 默认只通过 HTTPS 提交密码，并验证证书；连接失败不会自动改用 HTTP。
+; 仅在了解学校旧接口限制并接受明文密码风险后，手动设为 true。
+allow_insecure_http_login = false
 """
 
-__version__ = "1.4.3"
+__version__ = "1.4.4"
 
 EPORTAL_HOST = "http://eportal.hhu.edu.cn"
 SEEDS = [
@@ -90,6 +94,9 @@ SEEDS = [
     EPORTAL_HOST + "/",
 ]
 INTERFACE = EPORTAL_HOST + "/eportal/InterFace.do?method="
+# 登录页和服务发现可用 HTTP；密码只交给固定的认证端点，不跟随发现页地址。
+SECURE_LOGIN_URL = "https://eportal.hhu.edu.cn/eportal/InterFace.do?method=login"
+INSECURE_LOGIN_URL = "http://eportal.hhu.edu.cn/eportal/InterFace.do?method=login"
 
 UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -156,6 +163,7 @@ def load_config() -> None:
         "interval": config.getint("guard", "interval_minutes", fallback=1),
         "wifi_ssid": config.get("guard", "wifi_ssid", fallback="").strip(),
         "debug": config.getboolean("advanced", "debug", fallback=True),
+        "allow_insecure_http_login": config.getboolean("advanced", "allow_insecure_http_login", fallback=False),
         "notify_enabled": config.getboolean("notify", "enabled", fallback=True),
         "notify_on_success": config.getboolean("notify", "on_success", fallback=True),
         "notify_on_failure": config.getboolean("notify", "on_failure", fallback=True),
@@ -203,9 +211,45 @@ def online() -> bool:
 
 
 def ece(s) -> str:
-    """等价于页面 JS 的 encodeURIComponent 执行两次（doauthen 对所有参数如此）。"""
+    """页面 JS 的双重 encodeURIComponent：只是协议编码，不提供密码加密。"""
     safe = "-_.!~*'()"
     return urllib.parse.quote(urllib.parse.quote(str(s), safe=safe), safe=safe)
+
+
+class LoginTransportError(Exception):
+    """保护密码的 HTTPS 连接不可用；不能因此自动降级。"""
+
+
+def submit_login(body: str):
+    """所有登录入口共用的密码提交边界；默认验证 HTTPS，HTTP 必须显式同意。"""
+    insecure = CONFIG.get("allow_insecure_http_login", False) is True
+    if insecure:
+        warning = "已显式启用 allow_insecure_http_login：将通过 HTTP 明文发送学号和密码，同网段他人可能截获。"
+        say("[!] " + warning)
+        dlog("WARNING: " + warning)
+    endpoint = INSECURE_LOGIN_URL if insecure else SECURE_LOGIN_URL
+    response = http(endpoint, timeout=10, data=body)
+    if not insecure and (response[0] is None or response[0] in (301, 302, 303, 307, 308)):
+        raise LoginTransportError(
+            "HTTPS 登录连接失败或接口要求重定向，已停止本次登录，未改用 HTTP。"
+            "请检查网络、系统时间、证书及学校接口是否支持 HTTPS。"
+            "如学校只支持 HTTP，请先阅读 README 的明文风险说明，再自行决定是否在 "
+            "config.ini 的 [advanced] 中设置 allow_insecure_http_login = true。"
+        )
+    return response
+
+
+def redact_credentials(text: str) -> str:
+    """服务器可能回显凭据；诊断输出和断路器文件不能保留原文。"""
+    secrets = set()
+    for key in ("username", "password"):
+        value = str(CONFIG.get(key, ""))
+        if value:
+            secrets.update((value, ece(value), urllib.parse.quote(value, safe=""),
+                            json.dumps(value, ensure_ascii=True)[1:-1]))
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[已隐藏]")
+    return text
 
 
 # ---------------------------------------------------------------- 系统通知
@@ -415,16 +459,23 @@ def do_login() -> int:
         + "&queryString=" + ece(qs)
         + "&operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=" + ece("false")
     )
-    s, _, b = http(INTERFACE + "login", timeout=10, data=body)
+    try:
+        s, _, b = submit_login(body)
+    except LoginTransportError as error:
+        say("[x] " + str(error))
+        dlog("FAIL: HTTPS login transport unavailable; no HTTP fallback")
+        notify_failure(str(error))
+        return 6
     resp = b.decode("utf-8", errors="replace")
-    dlog(f"login http {s} resp: {resp[:400]}")
+    safe_resp = redact_credentials(resp)
+    dlog(f"login http {s} resp: {safe_resp[:400]}")
 
     try:
         j = json.loads(resp)
     except Exception:
         j = {}
     result = str(j.get("result", "")).lower()
-    message = str(j.get("message", ""))
+    message = redact_credentials(str(j.get("message", "")))
 
     if s == 200 and result == "success":
         time.sleep(3)
@@ -445,16 +496,16 @@ def do_login() -> int:
             say("    先用浏览器登录一次（输入验证码），再运行 --clear-flag")
             msg = "密码连续错误已触发验证码，已停止重试。请修正 config.ini 密码，先用浏览器登录一次，再运行 --clear-flag"
         else:
-            say(f"[x] 认证被拒：{message or resp[:200]}")
+            say(f"[x] 认证被拒：{message or safe_resp[:200]}")
             msg = f"账号或密码被服务器拒绝（{message or '未知原因'}），已停止重试。修正 config.ini 后运行 --clear-flag"
-        dlog(f"FAIL: auth rejected: {resp[:300]}")
+        dlog(f"FAIL: auth rejected: {safe_resp[:300]}")
         LOG_DIR.mkdir(exist_ok=True)
-        AUTH_FLAG.write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {resp[:500]}", encoding="utf-8")
+        AUTH_FLAG.write_text(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {safe_resp[:500]}", encoding="utf-8")
         # 断路器一次性通知：之后每分钟都会在标志处直接退出，不会重复弹
         if CONFIG["notify_enabled"]:
             notify_toast("校园网自动登录失败", msg)
         return 4
-    say(f"[x] 登录请求异常 HTTP {s}: {resp[:200]}")
+    say(f"[x] 登录请求异常 HTTP {s}: {safe_resp[:200]}")
     dlog(f"FAIL: login request error {s}")
     notify_failure(f"登录请求异常（HTTP {s}），将持续每分钟重试")
     return 2
@@ -547,7 +598,7 @@ def run_check() -> int:
     say(f"[4] 断路器: {'置位(认证被拒过) ' + str(AUTH_FLAG) if AUTH_FLAG.exists() else '未置位'}")
     if online():
         say("[5] 门户链路: 在线状态下登录页不对已认证设备开放（属正常），跳过服务解析")
-        say("[√] 自检完成：一切正常，守护脚本会在掉线时自动登录")
+        say("[√] 自检完成：当前在线；掉线时会按配置尝试登录（本次未验证登录接口）")
         return 0
     url, html = find_login_page()
     if not url:
@@ -604,6 +655,7 @@ def save_account(username: str, password: str, service: str) -> None:
         ("guard", "interval_minutes", "1"),
         ("guard", "wifi_ssid", "Hohai University"),
         ("advanced", "debug", "true"),
+        ("advanced", "allow_insecure_http_login", "false"),
     ):
         if not cp.has_section(section):
             cp.add_section(section)

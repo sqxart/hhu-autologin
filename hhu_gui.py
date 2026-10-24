@@ -313,6 +313,7 @@ def read_config() -> dict:
         "campus_area": cp.get("guard", "campus_area", fallback="jintan"),
         "notify_on_success": cp.getboolean("notify", "on_success", fallback=True),
         "notify_on_failure": cp.getboolean("notify", "on_failure", fallback=True),
+        "allow_insecure_http_login": cp.getboolean("advanced", "allow_insecure_http_login", fallback=False),
     }
 
 
@@ -329,6 +330,7 @@ def sync_runtime_config(cfg: dict) -> None:
         "notify_on_success": cfg["notify_on_success"],
         "notify_on_failure": cfg["notify_on_failure"],
         "notify_cooldown": 30,
+        "allow_insecure_http_login": cfg.get("allow_insecure_http_login", False),
     })
 
 
@@ -363,6 +365,7 @@ EXIT_CODE_MSG = {
     3: "! 已跳过：断路器置位或当前 WiFi 不在允许列表",
     4: "! 认证被拒：账号或密码错误（已停止重试）",
     5: "! 配置未填写：请先在「账号配置」里保存账号密码",
+    6: "! HTTPS 登录不可用：请检查网络、系统时间、证书及学校 HTTPS 支持。未自动改用 HTTP；详见日志与 README 的登录传输说明。",
 }
 
 
