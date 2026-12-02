@@ -11,10 +11,10 @@
     hhu_login.py --clear-flag   # 清除断路器标志（修正密码后使用）
 
 退出码:
-    0 正常（已在线 / 登录成功 / 干净跳过）
+    0 正常（已在线 / 登录成功 / SSID 不匹配时干净跳过）
     1 门户链路不可达
     2 登录后仍未上线 / 网络错误
-    3 跳过（断路器置位 / SSID 不匹配）
+    3 跳过（断路器置位）
     4 认证被服务器拒绝（账号密码错误 / 触发验证码 / 服务不存在）
     5 配置问题（config.ini 缺失或账号密码未填）
     6 HTTPS 登录连接或证书不可用 / 登录接口要求重定向（未降级到 HTTP）
@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -61,6 +62,8 @@ CONFIG_TEMPLATE = """[account]
 username =
 ; 校园网密码（信息门户密码）。注意：明文保存在本文件，请勿外传本机此文件
 password =
+; 密码按原样填写，百分号也只需写一次
+password_format = literal
 ; 服务关键词：校园网 / 移动 / 电信 / 联通（自动匹配登录页选项，支持三校区）
 service = 校园网
 
@@ -84,7 +87,7 @@ debug = true
 allow_insecure_http_login = false
 """
 
-__version__ = "1.4.4"
+__version__ = "1.4.5"
 
 EPORTAL_HOST = "http://eportal.hhu.edu.cn"
 SEEDS = [
@@ -148,17 +151,42 @@ CONFIG: dict = {}
 config = configparser.ConfigParser()
 
 
+def read_ini(*, for_update: bool = False) -> configparser.ConfigParser:
+    # 读取旧配置沿用 INI 插值；写入时只编辑原始字段，不解释用户输入。
+    cp = configparser.ConfigParser(interpolation=None) if for_update else configparser.ConfigParser()
+    try:
+        with CONFIG_FILE.open(encoding="utf-8") as stream:
+            cp.read_file(stream)
+    except FileNotFoundError:
+        pass
+    return cp
+
+
+def read_password(cp: configparser.ConfigParser) -> str:
+    raw = cp.get("account", "password", raw=True, fallback="")
+    encoding = cp.get("account", "password_format", raw=True, fallback="")
+    if encoding == "literal":
+        return raw
+    if encoding == "json-string":
+        return json.loads(raw)
+    # 旧版的 %% 和可解析的 %(...)s 必须取回原先实际提交的密码。
+    try:
+        return cp.get("account", "password", fallback="")
+    except configparser.InterpolationError:
+        return raw
+
+
 def load_config() -> None:
-    global CONFIG
+    global CONFIG, config
     if not CONFIG_FILE.exists():
         CONFIG_FILE.write_text(CONFIG_TEMPLATE, encoding="utf-8")
         say("[!] 已生成配置文件 config.ini，请填写学号和密码后重新运行")
         say("    " + str(CONFIG_FILE))
         sys.exit(5)
-    config.read(CONFIG_FILE, encoding="utf-8")
+    config = read_ini()
     CONFIG = {
         "username": config.get("account", "username", fallback="").strip(),
-        "password": config.get("account", "password", fallback="").strip(),
+        "password": read_password(config),
         "service": config.get("account", "service", fallback="校园网").strip(),
         "interval": config.getint("guard", "interval_minutes", fallback=1),
         "wifi_ssid": config.get("guard", "wifi_ssid", fallback="").strip(),
@@ -568,10 +596,11 @@ def do_logout() -> int:
     return 0
 
 
-def run_once() -> int:
+def check_connection_once() -> int | None:
+    """返回检测或登录结果；非目标 WiFi 上未做检测，返回 None。"""
     if not ssid_gate():
         dlog("skip: SSID 不在允许列表")
-        return 0
+        return None
     if online():
         dlog("online, skip")  # 心跳：日志里最近一行的时间即最近一次守护
         say("[*] 在线，无需登录")
@@ -585,6 +614,12 @@ def run_once() -> int:
             pass
         return 3
     return do_login()
+
+
+def run_once() -> int:
+    """计划任务与 CLI 将非目标 WiFi 视为正常跳过。"""
+    result = check_connection_once()
+    return 0 if result is None else result
 
 
 def run_check() -> int:
@@ -639,15 +674,18 @@ def detect_carrier_keyword(service_name: str) -> str:
     return "校园网"
 
 
-def save_account(username: str, password: str, service: str) -> None:
-    """把账号写入 config.ini 的 [account] 段，保留其余配置。"""
-    cp = configparser.ConfigParser()
-    if CONFIG_FILE.exists():
-        cp.read(CONFIG_FILE, encoding="utf-8")
+def config_with_account(username: str, password: str, service: str) -> configparser.ConfigParser:
+    cp = read_ini(for_update=True)
     if not cp.has_section("account"):
         cp.add_section("account")
     cp.set("account", "username", username)
-    cp.set("account", "password", password)
+    # INI 会裁掉边界空白；这种密码只保存一份带引号的 JSON 字符串。
+    if password != password.strip() or "\n" in password or "\r" in password:
+        cp.set("account", "password_format", "json-string")
+        cp.set("account", "password", json.dumps(password, ensure_ascii=False))
+    else:
+        cp.set("account", "password_format", "literal")
+        cp.set("account", "password", password)
     if service:
         cp.set("account", "service", service)
     # 新装用户：补齐守护默认配置（已有文件则不动用户改过的值）
@@ -659,11 +697,27 @@ def save_account(username: str, password: str, service: str) -> None:
     ):
         if not cp.has_section(section):
             cp.add_section(section)
-        if not cp.get(section, key, fallback="").strip():
+        if not cp.has_option(section, key):
             cp.set(section, key, val)
-    with CONFIG_FILE.open("w", encoding="utf-8") as f:
-        f.write("; 可手动编辑本文件；换密码后重新运行: hhu_login.py --setup\n")
-        cp.write(f)
+    return cp
+
+
+def write_ini(cp: configparser.ConfigParser) -> None:
+    """完整写入同目录临时文件后再替换，以保留上一次成功的配置。"""
+    staged = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_FILE.parent,
+                                         prefix=".hhu-config-", suffix=".tmp", delete=False)
+    try:
+        with staged as stream:
+            stream.write("; 可手动编辑本文件；换密码后重新运行: hhu_login.py --setup\n")
+            cp.write(stream)
+        os.replace(staged.name, CONFIG_FILE)
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+
+
+def save_account(username: str, password: str, service: str) -> None:
+    """把账号写入 config.ini 的 [account] 段，保留其余配置。"""
+    write_ini(config_with_account(username, password, service))
 
 
 def ask_password() -> str:
@@ -676,16 +730,16 @@ def ask_password() -> str:
     for _ in range(3):
         try:
             if hidden:
-                p1 = getpass.getpass("请输入校园网密码（输入不回显）: ").strip()
+                p1 = getpass.getpass("请输入校园网密码（输入不回显）: ")
             else:
-                p1 = input("请输入校园网密码: ").strip()
+                p1 = input("请输入校园网密码: ")
             if not p1:
                 say("[!] 密码不能为空，请重试")
                 continue
             if hidden:
-                p2 = getpass.getpass("再输一遍确认: ").strip()
+                p2 = getpass.getpass("再输一遍确认: ")
             else:
-                p2 = input("再输一遍确认: ").strip()
+                p2 = input("再输一遍确认: ")
         except (EOFError, KeyboardInterrupt):
             say("")
             return ""
@@ -713,12 +767,11 @@ def run_setup() -> int:
     # 读取已有配置（换服务商场景：账号密码可沿用）
     old = {}
     if CONFIG_FILE.exists():
-        cp = configparser.ConfigParser()
-        cp.read(CONFIG_FILE, encoding="utf-8")
+        cp = read_ini()
         if cp.has_section("account"):
             old = {
                 "username": cp.get("account", "username", fallback="").strip(),
-                "password": cp.get("account", "password", fallback="").strip(),
+                "password": read_password(cp),
                 "service": cp.get("account", "service", fallback="").strip(),
             }
     if old.get("username"):

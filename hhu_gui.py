@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import configparser
 import pathlib
 import shutil
 import subprocess
@@ -218,6 +217,13 @@ class TrayIcon:
         _user32.PostThreadMessageW(self._thread.ident, 0x0012, 0, 0)  # WM_QUIT
 
 SERVICE_CHOICES = ["校园网", "移动", "电信", "联通"]
+
+
+def service_key(value, display=""):
+    """已知运营商使用跨校区关键词，其他服务保留门户原值。"""
+    return next((key for key in SERVICE_CHOICES if key in value or key in display), value or display)
+
+
 # 校区 -> WiFi 门卫 SSID。服务提交值由服务器按校区自动下发，无需选校区；
 # 这里只影响"不在校园 WiFi 时跳过守护"的检查。江宁/西康路确切 SSID 待同学反馈，
 # 先用宽松值"Hohai"（子串匹配所有 Hohai 开头的 SSID）。
@@ -299,12 +305,10 @@ def uninstall_task():
 
 def read_config() -> dict:
     """读取现有配置（不要求账号已填，GUI 允许从零开始）。"""
-    cp = configparser.ConfigParser()
-    if hl.CONFIG_FILE.exists():
-        cp.read(hl.CONFIG_FILE, encoding="utf-8")
+    cp = hl.read_ini()
     return {
         "username": cp.get("account", "username", fallback=""),
-        "password": cp.get("account", "password", fallback=""),
+        "password": hl.read_password(cp),
         "service": cp.get("account", "service", fallback="校园网"),
         "interval": cp.getint("guard", "interval_minutes", fallback=1),
         "wifi_ssid": cp.get("guard", "wifi_ssid", fallback=""),
@@ -338,10 +342,7 @@ def save_all(username: str, password: str, service: str, interval: int, wifi_ssi
              auto_exit_after_login: bool = False, auto_exit_minutes: int = 0,
              campus_area: str = "jintan",
              notify_on_success: bool = True, notify_on_failure: bool = True) -> None:
-    hl.save_account(username, password, service)
-    cp = configparser.ConfigParser()
-    if hl.CONFIG_FILE.exists():
-        cp.read(hl.CONFIG_FILE, encoding="utf-8")
+    cp = hl.config_with_account(username, password, service)
     if not cp.has_section("guard"):
         cp.add_section("guard")
     cp.set("guard", "interval_minutes", str(max(1, int(interval))))
@@ -354,15 +355,14 @@ def save_all(username: str, password: str, service: str, interval: int, wifi_ssi
     cp.set("notify", "enabled", "true" if (notify_on_success or notify_on_failure) else "false")
     cp.set("notify", "on_success", "true" if notify_on_success else "false")
     cp.set("notify", "on_failure", "true" if notify_on_failure else "false")
-    with hl.CONFIG_FILE.open("w", encoding="utf-8") as f:
-        cp.write(f)
+    hl.write_ini(cp)
 
 
 EXIT_CODE_MSG = {
     0: "√ 检测完成：在线或已自动登录成功",
     1: "! 门户链路不可达（不在校园网？）",
     2: "! 登录失败：网络或服务器异常，将继续重试",
-    3: "! 已跳过：断路器置位或当前 WiFi 不在允许列表",
+    3: "! 已跳过：断路器置位",
     4: "! 认证被拒：账号或密码错误（已停止重试）",
     5: "! 配置未填写：请先在「账号配置」里保存账号密码",
     6: "! HTTPS 登录不可用：请检查网络、系统时间、证书及学校 HTTPS 支持。未自动改用 HTTP；详见日志与 README 的登录传输说明。",
@@ -503,7 +503,7 @@ class App(tk.Tk):
         if self._exiting:
             return
         if self._daemon_on:
-            self._bg(lambda: hl.run_once(), self._daemon_done, busy=False)
+            self._bg(hl.check_connection_once, self._daemon_done, busy=False)
         self.after(self._daemon_interval * 60000, self._daemon_tick)
 
     def _daemon_done(self, res):
@@ -737,8 +737,8 @@ class App(tk.Tk):
         sync_runtime_config(cfg)
         self.ent_user.insert(0, cfg["username"])
         self.ent_pass.insert(0, cfg["password"])
-        if cfg["service"] in SERVICE_CHOICES:
-            self.cmb_service.set(cfg["service"])
+        self._service_keys = {}
+        self.cmb_service.set(cfg["service"] or "校园网")
         self.spn_interval.delete(0, "end")
         self.spn_interval.insert(0, str(cfg["interval"]))
         self.var_exit_online.set(cfg["auto_exit_after_login"])
@@ -796,52 +796,67 @@ class App(tk.Tk):
 
     # ---------- 校区与服务联动
 
+    def _selected_service_key(self):
+        display = self.cmb_service.get()
+        return self._service_keys.get(display, display) or "校园网"
+
     def _sync_area_hint(self):
         """按所选校区更新服务选择：金坛用实测静态配置，其他校区现场抓取。"""
         area = self.cmb_area.get()
+        self._service_request = object()
+        preferred = self._selected_service_key()
+        self._service_keys = {}
+        self.cmb_service["values"] = list(dict.fromkeys([*SERVICE_CHOICES, preferred]))
+        self.cmb_service.set(preferred)
         if area.startswith("金坛"):
-            self.cmb_service["values"] = SERVICE_CHOICES
-            if self.cmb_service.get() not in SERVICE_CHOICES:
-                self.cmb_service.set("校园网")
             self.lbl_service_hint.config(text="金坛校区服务已实测，可直接选择",
                                          foreground=self.th["muted"])
         else:
             self.lbl_service_hint.config(text="正在抓取本校区服务列表...",
                                          foreground=self.th["muted"])
-            self._bg(lambda: hl.fetch_services(), self._on_services_fetched, busy=False)
+            self._refresh_services()
 
     def _on_campus_area(self):
         self._sync_area_hint()
 
-    def _on_services_fetched(self, services):
+    def _refresh_services(self, detected=""):
+        request = self._service_request = object()
+        original = self._selected_service_key()
+
+        def done(services):
+            if self._service_request is request:
+                self._on_services_fetched(services, detected if self._selected_service_key() == original else "")
+        self._bg(hl.fetch_services, done, busy=False)
+
+    def _on_services_fetched(self, services, detected):
+        preferred = service_key(detected) if detected else self._selected_service_key()
         if not isinstance(services, list) or not services:
+            if detected:
+                self.cmb_service["values"] = list(dict.fromkeys([*self.cmb_service["values"], preferred]))
+                self.cmb_service.set(preferred)
             self.lbl_service_hint.config(
                 text="✗ 抓取不到服务列表：请确认已连接对应校区校园网后重试",
                 foreground=self.th["err"])
             return
+        exact = detected or preferred
+        matched = next((v for v, d, _i in services if exact in (v, d)), None)
+        if matched is None:
+            matched = hl.pick_service(services, preferred)
         displays = [d for _v, d, _i in services]
+        selected = next((d for v, d, _i in services if v == matched), preferred)
+        self._service_keys = {d: service_key(v, d) for v, d, _i in services}
+        if not detected:
+            self._service_keys[selected] = preferred
+        if selected not in displays:
+            displays.append(selected)
         self.cmb_service["values"] = displays
-        self.cmb_service.set(displays[0])
-        self.lbl_service_hint.config(text=f"✓ 已获取本校区 {len(displays)} 项服务，请选择",
-                                     foreground=self.th["ok"])
-
-    def _fetch_and_pick_service(self, real):
-        """一键抓取（非金坛校区）：拉服务列表并选中当前会话对应的服务。"""
-        def done(services):
-            if isinstance(services, list) and services:
-                displays = [d for _v, d, _i in services]
-                self.cmb_service["values"] = displays
-                match = next((d for v, d, _i in services if real in (v, d)), displays[0])
-                self.cmb_service.set(match)
-                self.lbl_service_hint.config(text=f"✓ 已获取本校区 {len(displays)} 项服务",
-                                             foreground=self.th["ok"])
-            else:
-                kw = hl.detect_carrier_keyword(real)
-                if kw in SERVICE_CHOICES:
-                    self.cmb_service.set(kw)
-                self.lbl_service_hint.config(
-                    text="抓取服务列表失败，已按关键词「" + kw + "」选择", foreground=self.th["err"])
-        return done
+        self.cmb_service.set(selected)
+        if matched is None:
+            self.lbl_service_hint.config(text="服务列表中没有当前选择，已保留原配置，可另选服务",
+                                         foreground=self.th["err"])
+        else:
+            self.lbl_service_hint.config(text=f"✓ 已获取本校区 {len(services)} 项服务，请选择",
+                                         foreground=self.th["ok"])
 
     def _toggle_auto(self):
         self.var_autostart.set(not self.var_autostart.get())
@@ -934,6 +949,8 @@ class App(tk.Tk):
 
     def on_fetch(self):
         self.lbl_real.config(text="正在抓取（需已登录校园网）...", foreground=self.th["muted"])
+        request = self._service_request
+        original = self._selected_service_key()
 
         def work():
             if not hl.portal_reachable():
@@ -941,6 +958,9 @@ class App(tk.Tk):
             info = hl.get_online_info(hl.fetch_user_index())
             return ("ok", info)
         def done(res):
+            if self._service_request is not request:
+                self.lbl_real.config(text="校区或服务已切换，请按需重新抓取", foreground=self.th["muted"])
+                return
             kind, info = res if isinstance(res, tuple) else ("error", None)
             if kind == "error":
                 self.lbl_real.config(text="抓取失败，请确认在校园网内并已登录", foreground=self.th["err"])
@@ -955,24 +975,24 @@ class App(tk.Tk):
                 self.lbl_real.config(text="未抓到会话信息：请先在浏览器登录校园网再试",
                                      foreground=self.th["err"])
                 return
-            kw = hl.detect_carrier_keyword(real)
             self.ent_user.delete(0, "end")
             self.ent_user.insert(0, username)
-            if self.cmb_area.get().startswith("金坛"):
-                if kw in SERVICE_CHOICES:
+            if real and self._selected_service_key() == original:
+                if self.cmb_area.get().startswith("金坛"):
+                    kw = service_key(real)
+                    self.cmb_service["values"] = list(dict.fromkeys([*self.cmb_service["values"], kw]))
                     self.cmb_service.set(kw)
-            else:
-                self._bg(lambda: hl.fetch_services(), self._fetch_and_pick_service(real), busy=False)
+                else:
+                    self._refresh_services(real)
             self.lbl_real.config(
-                text=f"✓ 抓取成功: {username} · 当前服务「{real}」→ 已选关键词「{kw}」",
+                text=f"✓ 抓取成功: {username} · 当前服务「{real or '未知'}」",
                 foreground=self.th["ok"])
         self._bg(work, done)
 
     def on_save(self):
         username = self.ent_user.get().strip()
-        password = self.ent_pass.get().strip()
-        service_sel = self.cmb_service.get().strip() or "校园网"
-        service = service_sel if service_sel in SERVICE_CHOICES else (hl.detect_carrier_keyword(service_sel) or "校园网")
+        password = self.ent_pass.get()
+        service = self._selected_service_key()
         try:
             interval = int(self.spn_interval.get())
         except ValueError:
@@ -987,20 +1007,26 @@ class App(tk.Tk):
         except ValueError:
             exit_min = 0
 
+        options = dict(auto_exit_after_login=self.var_exit_online.get(),
+                       auto_exit_minutes=exit_min,
+                       campus_area=CAMPUS_AREA.get(self.cmb_area.get(), ("jintan",))[0],
+                       notify_on_success=self.var_notify_ok.get(),
+                       notify_on_failure=self.var_notify_fail.get())
+        autostart = self.var_autostart.get()
+
         def work():
-            save_all(username, password, service, interval, ssid,
-                     auto_exit_after_login=self.var_exit_online.get(),
-                     auto_exit_minutes=exit_min,
-                     campus_area=CAMPUS_AREA.get(self.cmb_area.get(), ("jintan",))[0],
-                     notify_on_success=self.var_notify_ok.get(),
-                     notify_on_failure=self.var_notify_fail.get())
+            save_all(username, password, service, interval, ssid, **options)
             sync_runtime_config(read_config())
-            if self.var_autostart.get():
+            if autostart:
                 return install_task(interval)
             return (True, "")
         def done(res):
-            if isinstance(res, tuple) and res and res[0] is False:
-                messagebox.showerror("自启注册失败", res[1])
+            if res[0] is not True:
+                if res[0] is False:
+                    messagebox.showerror("自启注册失败", "配置已保存，但未能注册自启任务。\n" + res[1])
+                else:
+                    messagebox.showerror("保存失败", "无法保存或应用配置，请检查 config.ini 格式和目录写入权限。")
+                return
             hl.AUTH_FLAG.unlink(missing_ok=True)
             messagebox.showinfo("已保存",
                                 f"配置已保存并生效\n学号: {username}\n服务: {service}\n检测间隔: {interval} 分钟")
@@ -1020,16 +1046,15 @@ class App(tk.Tk):
                      lambda res: self._refresh_autostart())
 
     def on_check(self):
-        def work():
-            return hl.run_once()
         def done(res):
-            if not isinstance(res, int):
+            if res is None:
+                messagebox.showinfo("检测结果", "已跳过：当前 WiFi 不在允许列表")
+            elif isinstance(res, int):
+                messagebox.showinfo("检测结果", EXIT_CODE_MSG.get(res, f"退出码 {res}"))
+            else:
                 messagebox.showerror("内部错误", f"检测过程出现异常：{res!r}")
-                self._refresh_status()
-                return
-            messagebox.showinfo("检测结果", EXIT_CODE_MSG.get(res, f"退出码 {res}"))
             self._refresh_status()
-        self._bg(work, done)
+        self._bg(hl.check_connection_once, done)
 
     def on_logout(self):
         if not messagebox.askyesno("退出确认",
