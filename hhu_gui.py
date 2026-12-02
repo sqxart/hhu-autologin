@@ -346,7 +346,7 @@ def save_all(username: str, password: str, service: str, interval: int, wifi_ssi
     if not cp.has_section("guard"):
         cp.add_section("guard")
     cp.set("guard", "interval_minutes", str(max(1, int(interval))))
-    cp.set("guard", "wifi_ssid", wifi_ssid.strip())
+    cp.set("guard", "wifi_ssid", hl.escape_ini_value(wifi_ssid.strip()))
     cp.set("guard", "auto_exit_after_login", "true" if auto_exit_after_login else "false")
     cp.set("guard", "auto_exit_minutes", str(max(0, int(auto_exit_minutes))))
     cp.set("guard", "campus_area", campus_area)

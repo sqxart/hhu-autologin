@@ -674,11 +674,16 @@ def detect_carrier_keyword(service_name: str) -> str:
     return "校园网"
 
 
+def escape_ini_value(value: str) -> str:
+    """让普通 INI 字段经过 ConfigParser 插值后仍得到表单原文。"""
+    return value.replace("%", "%%")
+
+
 def config_with_account(username: str, password: str, service: str) -> configparser.ConfigParser:
     cp = read_ini(for_update=True)
     if not cp.has_section("account"):
         cp.add_section("account")
-    cp.set("account", "username", username)
+    cp.set("account", "username", escape_ini_value(username))
     # INI 会裁掉边界空白；这种密码只保存一份带引号的 JSON 字符串。
     if password != password.strip() or "\n" in password or "\r" in password:
         cp.set("account", "password_format", "json-string")
@@ -687,7 +692,7 @@ def config_with_account(username: str, password: str, service: str) -> configpar
         cp.set("account", "password_format", "literal")
         cp.set("account", "password", password)
     if service:
-        cp.set("account", "service", service)
+        cp.set("account", "service", escape_ini_value(service))
     # 新装用户：补齐守护默认配置（已有文件则不动用户改过的值）
     for section, key, val in (
         ("guard", "interval_minutes", "1"),
